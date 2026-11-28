@@ -1,21 +1,17 @@
-# Pi
+# Pi 默认插件
 
-这套配置安装 `pi-codex-app-server@0.1.2`，支持可选的代理，并让手机端新对话沿用上次选用的模型。没有历史选择时，使用 Pi 的默认模型。
-
-## 安装
-
-先安装 Pi 1.7.x。需要 Git、npm 和支持 `http.setGlobalProxyFromEnv` 的 Node.js 24（Pi 自带的 Node 也可以）。在仓库根目录运行：
+先[安装 Pi](https://pi.dev/)，再在本仓库根目录运行：
 
 ```sh
 sh pi/install.sh
 ```
 
-如果以前安装过 npm 版，在旧 Pi 会话中运行 `/codex-server stop` 并退出，再运行 `pi remove npm:pi-codex-app-server`，然后执行上面的安装脚本。
+脚本按 [`plugins.txt`](plugins.txt) 中的列表为当前用户安装插件。每行一个 Pi 软件包来源，例如 `npm:remote-pi`；空行和以 `#` 开头的注释行会被跳过。npm 插件不固定版本，默认安装最新发布版。用 `pi list` 查看已安装的插件。
 
-## 使用 Remote
+## Remote Pi
 
-1. 若需要代理，在启动 Pi **前**设置 `export PI_CODEX_PROXY=http://127.0.0.1:7890`，端口按本机配置修改。不设则不额外指定代理；改完后需重启 Pi 和后台服务。
-2. 启动 `pi`，用 `/login` 选择 **OpenAI Codex**，登录你的 ChatGPT 账号。**Remote 必须使用 OpenAI Codex OAuth 登录，API Key 不可替代。**
-3. 在 Pi 中运行 `/codex-server pair`，用手机上的 ChatGPT 扫码。每台新主机分别配对。
+安装后重新启动 `pi`，输入 `/remote-pi` 完成首次设置。只在本机使用时可不启用 relay；如需手机连接，启用 relay 后运行 `/remote-pi pair`，使用 [Remote Pi 手机端](https://remote-pi.jacobmoura.work/#get-the-app)扫码。
 
-凭据、会话和运行状态只保存在本机。本配置不提供 Codex 沙箱或「替我批准」。
+## 从旧版迁移
+
+安装脚本不会卸载已有插件。如果旧会话还在运行 Codex App Server，先在其中运行 `/codex-server stop` 并退出。用 `pi list` 确认旧插件的来源，再用 `pi remove <来源>` 移除：npm 版通常是 `npm:pi-codex-app-server`，旧脚本安装的则是 Pi 用户配置目录下的 `dotfiles-pi-codex-app-server` 本地路径。
