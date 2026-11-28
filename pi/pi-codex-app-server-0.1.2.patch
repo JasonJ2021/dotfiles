@@ -1,0 +1,226 @@
+diff --git a/dist/cli.js b/dist/cli.js
+index e583577..be9eb16 100755
+--- a/dist/cli.js
++++ b/dist/cli.js
+@@ -1,5 +1,8 @@
+ #!/usr/bin/env node
+ 
++import { ModelPreference } from './model-preference.js';
++import { configureDaemonProxy, remoteFetch, remoteWebSocketAgent } from './remote-proxy.js';
++
+ // src/cli.ts
+ import { dispose } from "@logtape/logtape";
+ 
+@@ -435,7 +438,7 @@ var persistEnrollment = (database, auth, endpoints, serverName, response) => {
+ };
+ var refreshEnrollment = async (options) => {
+   const currentInstallationId = getOrCreateInstallationId(options.database);
+-  const httpResponse = await fetch(options.endpoints.refreshUrl, {
++  const httpResponse = await remoteFetch(options.endpoints.refreshUrl, {
+     body: JSON.stringify({
+       installation_id: currentInstallationId,
+       server_id: options.currentEnrollment.serverId
+@@ -476,7 +479,7 @@ var loadOrEnroll = async (options) => {
+     }
+   }
+   const currentInstallationId = getOrCreateInstallationId(options.database);
+-  const httpResponse = await fetch(options.endpoints.enrollUrl, {
++  const httpResponse = await remoteFetch(options.endpoints.enrollUrl, {
+     body: JSON.stringify({
+       app_server_version: CODEX_APP_SERVER_COMPATIBILITY_VERSION,
+       arch: arch2(),
+@@ -561,7 +564,7 @@ var startRemoteControlPairing = async (config) => {
+       database,
+       endpoints: remoteEndpoints
+     });
+-    const httpResponse = await fetch(remoteEndpoints.pairUrl, {
++    const httpResponse = await remoteFetch(remoteEndpoints.pairUrl, {
+       body: JSON.stringify({ manual_code: true }),
+       headers: {
+         Authorization: `Bearer ${enrollment.remoteControlToken}`,
+@@ -71283,7 +71286,21 @@ class JsonRpcConnection {
+     this.#transport.close();
+   }
+   registerRequest(method, handler) {
+-    this.#peer.addMethod(method, handler);
++    if (method !== 'thread/start' && method !== 'thread/resume' && method !== 'turn/start') {
++      this.#peer.addMethod(method, handler);
++      return;
++    }
++    this.#peer.addMethod(method, async (params, context) => {
++      try {
++        return await handler(params, context);
++      } catch (error) {
++        const reason = error instanceof Error ? `: ${error.message}` : '';
++        this.#logger.error(`${method} failed${reason}`, {
++          transport: this.#clientId.startsWith('remote-') ? 'remote' : 'local',
++        });
++        throw error;
++      }
++    });
+   }
+   registerCompatibilityFallbacks() {
+     for (const method of CodexClientMethodNames) {
+@@ -71750,7 +71767,7 @@ class RemoteControlRelay {
+         "x-codex-subscribe-cursor": this.#subscribeCursor
+       });
+     }
+-    const socket = new WebSocket(enrollment.websocketUrl, { headers });
++    const socket = new WebSocket(enrollment.websocketUrl, { headers, agent: remoteWebSocketAgent() });
+     let lastPongAt = Date.now();
+     const healthTimer = setInterval(() => {
+       if (socket.readyState !== WebSocket.OPEN) {
+@@ -72098,14 +72115,29 @@ var toCodexModel = (model, providerDisplayName, defaultKey) => {
+ 
+ class PiModelCatalog {
+   #modelRuntime;
+-  constructor(modelRuntime) {
++  #preference;
++  constructor(modelRuntime, preference) {
+     this.#modelRuntime = modelRuntime;
++    this.#preference = preference;
++  }
++  #orderedModels() {
++    const models = this.#modelRuntime.modelRegistry.getAvailable();
++    for (const key of this.#preference.preferredKeys()) {
++      if (!key) continue;
++      const index = models.findIndex((model) => modelKey(model) === key);
++      if (index === 0) return models;
++      if (index > 0) return [models[index], ...models.slice(0, index), ...models.slice(index + 1)];
++    }
++    return models;
++  }
++  remember(model) {
++    this.#preference.remember(modelKey(model));
+   }
+   async list(params, signal) {
+     await this.#modelRuntime.refreshModels(signal);
+     const offset = params.cursor ? cursorSchema.parse(params.cursor) : 0;
+     const pageSize = Math.min(Math.max(params.limit ?? DEFAULT_PAGE_SIZE, 1), MAX_PAGE_SIZE);
+-    const models = this.#modelRuntime.modelRegistry.getAvailable();
++    const models = this.#orderedModels();
+     const defaultModel = models.at(0);
+     const defaultKey = defaultModel ? modelKey(defaultModel) : undefined;
+     const page = models.slice(offset, offset + pageSize);
+@@ -72117,7 +72149,7 @@ class PiModelCatalog {
+   }
+   resolve(key) {
+     if (!key) {
+-      return this.#modelRuntime.modelRegistry.getAvailable().at(0);
++      return this.#orderedModels().at(0);
+     }
+     const identity = decodeModelKey(key);
+     return identity ? this.#modelRuntime.modelRuntime.getModel(identity.provider, identity.modelId) : undefined;
+@@ -72380,6 +72412,7 @@ class PiLiveSessionManager {
+     });
+     this.#loaded.set(session.sessionId, { session });
+     const thread = await this.#threadFor(session, params.threadSource);
++    if (params.model) this.#modelCatalog.remember(model);
+     return PiLiveSessionManager.#startResponse(session, thread);
+   }
+   async resume(threadId) {
+@@ -72414,6 +72447,7 @@ class PiLiveSessionManager {
+     }
+     if (model) {
+       await loaded.session.setModel(model);
++      this.#modelCatalog.remember(model);
+     }
+     if (params.effort) {
+       loaded.session.setThinkingLevel(thinkingLevelSchema.parse(params.effort));
+@@ -73174,7 +73208,7 @@ class AppServer {
+ var createAppServer = async (config) => {
+   const database = new MetadataDatabase(config.paths.database);
+   const piModelRuntime = await PiModelRuntime.create(config);
+-  const modelCatalog = new PiModelCatalog(piModelRuntime);
++  const modelCatalog = new PiModelCatalog(piModelRuntime, new ModelPreference(config));
+   const sessionRepository = new PiSessionRepository(database);
+   const threadCatalog = new PiThreadCatalog({
+     database,
+@@ -73223,6 +73257,7 @@ var handleSocket = async (socket, appServer, logger) => {
+   }
+ };
+ var runDaemon = async (config) => {
++  configureDaemonProxy();
+   if (config.listenUrl.protocol !== "ws:") {
+     throw new Error("Direct daemon listening supports ws://. Terminate TLS in a local proxy for wss://.");
+   }
+diff --git a/dist/extension/index.js b/dist/extension/index.js
+index 5215ebf..bf0d94a 100644
+--- a/dist/extension/index.js
++++ b/dist/extension/index.js
+@@ -172,6 +172,8 @@ import { setTimeout as delay2 } from "node:timers/promises";
+ import { fileURLToPath as fileURLToPath2 } from "node:url";
+ import { z as z8 } from "zod";
+ 
++import { remoteFetch } from '../remote-proxy.js';
++
+ // src/remote/pairing.ts
+ import { z as z7 } from "zod";
+ 
+@@ -508,7 +510,7 @@ var persistEnrollment = (database, auth, endpoints, serverName, response) => {
+ };
+ var refreshEnrollment = async (options) => {
+   const currentInstallationId = getOrCreateInstallationId(options.database);
+-  const httpResponse = await fetch(options.endpoints.refreshUrl, {
++  const httpResponse = await remoteFetch(options.endpoints.refreshUrl, {
+     body: JSON.stringify({
+       installation_id: currentInstallationId,
+       server_id: options.currentEnrollment.serverId
+@@ -549,7 +551,7 @@ var loadOrEnroll = async (options) => {
+     }
+   }
+   const currentInstallationId = getOrCreateInstallationId(options.database);
+-  const httpResponse = await fetch(options.endpoints.enrollUrl, {
++  const httpResponse = await remoteFetch(options.endpoints.enrollUrl, {
+     body: JSON.stringify({
+       app_server_version: CODEX_APP_SERVER_COMPATIBILITY_VERSION,
+       arch: arch2(),
+@@ -634,7 +636,7 @@ var startRemoteControlPairing = async (config) => {
+       database,
+       endpoints: remoteEndpoints
+     });
+-    const httpResponse = await fetch(remoteEndpoints.pairUrl, {
++    const httpResponse = await remoteFetch(remoteEndpoints.pairUrl, {
+       body: JSON.stringify({ manual_code: true }),
+       headers: {
+         Authorization: `Bearer ${enrollment.remoteControlToken}`,
+diff --git a/dist/index.js b/dist/index.js
+index c026226..6e8ce40 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -500,6 +500,8 @@ class MetadataDatabase {
+     }).run();
+   }
+ }
++import { remoteFetch } from './remote-proxy.js';
++
+ // src/remote/pairing.ts
+ import { z as z6 } from "zod";
+ 
+@@ -590,7 +592,7 @@ var persistEnrollment = (database, auth, endpoints, serverName, response) => {
+ };
+ var refreshEnrollment = async (options) => {
+   const currentInstallationId = getOrCreateInstallationId(options.database);
+-  const httpResponse = await fetch(options.endpoints.refreshUrl, {
++  const httpResponse = await remoteFetch(options.endpoints.refreshUrl, {
+     body: JSON.stringify({
+       installation_id: currentInstallationId,
+       server_id: options.currentEnrollment.serverId
+@@ -631,7 +633,7 @@ var loadOrEnroll = async (options) => {
+     }
+   }
+   const currentInstallationId = getOrCreateInstallationId(options.database);
+-  const httpResponse = await fetch(options.endpoints.enrollUrl, {
++  const httpResponse = await remoteFetch(options.endpoints.enrollUrl, {
+     body: JSON.stringify({
+       app_server_version: CODEX_APP_SERVER_COMPATIBILITY_VERSION,
+       arch: arch2(),
+@@ -716,7 +718,7 @@ var startRemoteControlPairing = async (config) => {
+       database,
+       endpoints: remoteEndpoints
+     });
+-    const httpResponse = await fetch(remoteEndpoints.pairUrl, {
++    const httpResponse = await remoteFetch(remoteEndpoints.pairUrl, {
+       body: JSON.stringify({ manual_code: true }),
+       headers: {
+         Authorization: `Bearer ${enrollment.remoteControlToken}`,
